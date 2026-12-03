@@ -1,0 +1,433 @@
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import {
+      getDatabase,
+      ref,
+      push,
+      onChildAdded,
+      off
+    } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+    const API_KEY = "AIzaSyCIVfy5wgjPFlqZhIFKGYsn83GJPg7MLmg";
+
+    const firebaseConfig = {
+      apiKey: API_KEY,
+      authDomain: "gupshup-6b65f.firebaseapp.com",
+      databaseURL: "https://gupshup-6b65f-default-rtdb.asia-southeast1.firebasedatabase.app",
+      projectId: "gupshup-6b65f",
+      storageBucket: "gupshup-6b65f.firebasestorage.app",
+      messagingSenderId: "321745721988",
+      appId: "1:321745721988:web:7cd0486250c6c48d7040d1"
+    };
+
+    let db = null;
+    try {
+      const app = initializeApp(firebaseConfig);
+      db = getDatabase(app);
+    } catch (e) {
+      console.error("Firebase init issue:", e);
+    }
+
+    let currentUser = "Me";
+    let chatPartner = "Navin Roy";
+    let currentRoom = "room_1";
+    let targetLang = "none";
+    let activeRoomRef = null;
+    const seenMsgKeys = new Set();
+    const translationCache = new Map();
+    const messageItems = [];
+
+    const chatBody = document.getElementById("chatBody");
+    const chatForm = document.getElementById("chatForm");
+    const msgInput = document.getElementById("msgInput");
+    const toggleSwitchBtn = document.getElementById("toggleSwitchBtn");
+    const switchPanel = document.getElementById("switchPanel");
+    const myNameInput = document.getElementById("myNameInput");
+    const chatPartnerInput = document.getElementById("chatPartnerInput");
+    const roomSelect = document.getElementById("roomSelect");
+    const langSelect = document.getElementById("langSelect");
+    const applySwitchBtn = document.getElementById("applySwitchBtn");
+    const headerChatTitle = document.getElementById("headerChatTitle");
+    const headerSubStatus = document.getElementById("headerSubStatus");
+    const avatarInitials = document.getElementById("avatarInitials");
+
+    const openCameraBtn = document.getElementById("openCameraBtn");
+    const closeCameraBtn = document.getElementById("closeCameraBtn");
+    const switchCameraBtn = document.getElementById("switchCameraBtn");
+    const captureBtn = document.getElementById("captureBtn");
+    const retakeBtn = document.getElementById("retakeBtn");
+    const sendSnapBtn = document.getElementById("sendSnapBtn");
+    const cameraScreen = document.getElementById("cameraScreen");
+    const previewScreen = document.getElementById("previewScreen");
+    const cameraFeed = document.getElementById("cameraFeed");
+    const photoCanvas = document.getElementById("photoCanvas");
+    const capturedImage = document.getElementById("capturedImage");
+
+    let currentStream = null;
+    let useFrontCamera = true;
+    let finalImageData = "";
+
+    function getInitials(name) {
+      const parts = (name || "NR").trim().split(/\s+/);
+      if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+      return (parts[0].slice(0, 2) || "NR").toUpperCase();
+    }
+
+    function updateHeaderUI() {
+      const langLabel = targetLang === "none" ? "Original" : targetLang.toUpperCase();
+      headerChatTitle.textContent = chatPartner;
+      headerSubStatus.textContent = `Online • ${currentRoom} • ${langLabel}`;
+      avatarInitials.innerHTML = `${getInitials(chatPartner)}<span class="avatar-dot"></span>`;
+    }
+
+    function formatMessageTime(ts) {
+      if (!ts) return "";
+      const date = new Date(Number(ts));
+      if (isNaN(date.getTime())) return "";
+      return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12: true });
+    }
+
+    function normalizeHinglishForTranslate(text) {
+      let cleaned = text.trim();
+      cleaned = cleaned.replace(/\bhaa+\b/gi, "haan");
+      cleaned = cleaned.replace(/\btabiyat\s+kharab\b/gi, "bimar");
+      return cleaned;
+    }
+
+    function looksLikeHinglish(text) {
+      const hasNonLatin = /[^\u0000-\u007F]/.test(text);
+      if (hasNonLatin) return false;
+      const hinglishWords = [
+        "kaise", "kaisa", "kaisi", "kya", "khana", "kha", "liye", "liya", "ho", "hai",
+        "hain", "hun", "hoon", "main", "mein", "tum", "aap", "bhai", "dost", "yaar",
+        "acha", "accha", "theek", "thik", "kahan", "kab", "kyun", "kuch", "bahut",
+        "kal", "aaj", "abhi", "karo", "karna", "chal", "chalo", "milte", "baat", "sun",
+        "gaya", "gayi", "gaye", "nahi", "nahin", "kyunki", "isiliye", "mummy", "tabiyat", "kharab"
+      ];
+      const tokens = text.toLowerCase().replace(/[^a-z\s]/g, " ").split(/\s+/).filter(Boolean);
+      return tokens.some((w) => hinglishWords.includes(w));
+    }
+
+    async function fetchGoogleTranslate(text, sl, tl) {
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const json = await res.json();
+      const parts = json?.[0];
+      if (!Array.isArray(parts)) return "";
+      return parts.map((p) => p?.[0] || "").join("").trim();
+    }
+
+    async function convertToTargetLanguage(text, toLang) {
+      if (!text || toLang === "none") return "";
+
+      const cacheKey = `${toLang}::${text}`;
+      if (translationCache.has(cacheKey)) {
+        return translationCache.get(cacheKey);
+      }
+
+      const isHinglish = looksLikeHinglish(text);
+      const preparedText = isHinglish ? normalizeHinglishForTranslate(text) : text;
+
+      try {
+        if (isHinglish) {
+          if (toLang === "hi") {
+            const hiText = await fetchGoogleTranslate(preparedText, "en", "hi");
+            if (hiText) {
+              translationCache.set(cacheKey, hiText);
+              return hiText;
+            }
+          } else {
+            const hiText = await fetchGoogleTranslate(preparedText, "en", "hi");
+            const sourceForTarget = hiText || preparedText;
+            const finalText = await fetchGoogleTranslate(sourceForTarget, "auto", toLang);
+            if (finalText) {
+              translationCache.set(cacheKey, finalText);
+              return finalText;
+            }
+          }
+        }
+
+        const directText = await fetchGoogleTranslate(preparedText, "auto", toLang);
+        if (directText) {
+          translationCache.set(cacheKey, directText);
+          return directText;
+        }
+      } catch (err) {
+        console.error("Translate error:", err);
+      }
+
+      return text;
+    }
+
+    function applyTranslationToItem(item, forceShow = false) {
+      if (!item || !item.data?.text || !item.transEl || !item.toggleBtn) return;
+      if (targetLang === "none" && !forceShow) {
+        item.transEl.classList.remove("visible");
+        item.transEl.textContent = "";
+        item.toggleBtn.textContent = "Translate";
+        return;
+      }
+
+      const activeLang = targetLang === "none" ? "hi" : targetLang;
+      item.transEl.classList.add("visible");
+      item.transEl.textContent = "अनुवाद हो रहा है...";
+
+      convertToTargetLanguage(item.data.text, activeLang).then((converted) => {
+        item.transEl.textContent = converted || item.data.text;
+        item.toggleBtn.textContent = "Hide";
+        chatBody.scrollTop = chatBody.scrollHeight;
+      });
+    }
+
+    function refreshAllTranslations() {
+      for (const item of messageItems) applyTranslationToItem(item, false);
+    }
+
+    function appendSingleMessage(data, msgKey = "") {
+      if (!data || (!data.text && !data.image)) return;
+
+      const contentSignature = `${data.sender || ""}::${data.text || ""}::${data.image ? data.image.slice(0, 48) : ""}::${data.timestamp || ""}`;
+      if (msgKey && seenMsgKeys.has(msgKey)) return;
+      if (seenMsgKeys.has(contentSignature)) return;
+
+      if (msgKey) seenMsgKeys.add(msgKey);
+      seenMsgKeys.add(contentSignature);
+
+      const row = document.createElement("div");
+      const isOutgoing = data.sender === currentUser;
+      row.className = `msg-row ${isOutgoing ? "outgoing" : "incoming"}`;
+
+      const wrap = document.createElement("div");
+      wrap.className = "msg-wrap";
+
+      const senderLabel = document.createElement("span");
+      senderLabel.className = "msg-sender";
+      senderLabel.textContent = data.sender || "User";
+      wrap.appendChild(senderLabel);
+
+      const bubble = document.createElement("div");
+      bubble.className = "msg-bubble";
+
+      if (data.image) {
+        const img = document.createElement("img");
+        img.src = data.image;
+        img.alt = "Snap photo";
+        img.className = "msg-photo";
+        bubble.appendChild(img);
+      }
+
+      if (data.text) {
+        const textSpan = document.createElement("span");
+        textSpan.textContent = data.text;
+        bubble.appendChild(textSpan);
+      }
+
+      wrap.appendChild(bubble);
+
+      let transEl = null;
+      let toggleBtn = null;
+
+      if (data.text) {
+        transEl = document.createElement("div");
+        transEl.className = "msg-translated";
+        wrap.appendChild(transEl);
+      }
+
+      const metaRow = document.createElement("div");
+      metaRow.className = "msg-meta-row";
+
+      const formattedTime = formatMessageTime(data.timestamp);
+      if (formattedTime) {
+        const timeEl = document.createElement("span");
+        timeEl.className = "msg-time";
+        timeEl.textContent = formattedTime;
+        metaRow.appendChild(timeEl);
+      }
+
+      if (data.text && transEl) {
+        toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "translate-tap-btn";
+        toggleBtn.textContent = "Translate";
+        metaRow.appendChild(toggleBtn);
+      }
+
+      wrap.appendChild(metaRow);
+      row.appendChild(wrap);
+      chatBody.appendChild(row);
+
+      if (data.text && transEl && toggleBtn) {
+        const item = { data, bubble, transEl, toggleBtn };
+        messageItems.push(item);
+
+        const handleToggle = () => {
+          if (transEl.classList.contains("visible")) {
+            transEl.classList.remove("visible");
+            toggleBtn.textContent = "Translate";
+          } else {
+            applyTranslationToItem(item, true);
+          }
+        };
+
+        bubble.addEventListener("click", handleToggle);
+        toggleBtn.addEventListener("click", handleToggle);
+
+        if (targetLang !== "none") applyTranslationToItem(item, false);
+      }
+
+      chatBody.scrollTop = chatBody.scrollHeight;
+    }
+
+    async function startCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        alert("इस ब्राउज़र में कैमरा सपोर्ट नहीं है। कृपया HTTPS लिंक खोलें।");
+        return;
+      }
+
+      if (currentStream) {
+        currentStream.getTracks().forEach((track) => track.stop());
+        currentStream = null;
+      }
+
+      const constraints = {
+        video: { facingMode: useFrontCamera ? "user" : "environment" },
+        audio: false
+      };
+
+      try {
+        currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+        cameraFeed.srcObject = currentStream;
+        cameraFeed.style.transform = useFrontCamera ? "scaleX(-1)" : "scaleX(1)";
+        cameraScreen.classList.add("open");
+      } catch (err) {
+        alert("कैमरा एक्सेस नहीं मिल पाया: " + err.message);
+      }
+    }
+
+    function stopCamera() {
+      if (currentStream) {
+        currentStream.getTracks().forEach((track) => track.stop());
+        currentStream = null;
+      }
+      cameraScreen.classList.remove("open");
+    }
+
+    openCameraBtn.addEventListener("click", () => {
+      previewScreen.classList.remove("open");
+      startCamera();
+    });
+
+    closeCameraBtn.addEventListener("click", stopCamera);
+
+    switchCameraBtn.addEventListener("click", () => {
+      useFrontCamera = !useFrontCamera;
+      startCamera();
+    });
+
+    captureBtn.addEventListener("click", () => {
+      if (!cameraFeed.videoWidth || !cameraFeed.videoHeight) return;
+
+      photoCanvas.width = cameraFeed.videoWidth;
+      photoCanvas.height = cameraFeed.videoHeight;
+      const ctx = photoCanvas.getContext("2d");
+
+      ctx.save();
+      if (useFrontCamera) {
+        ctx.translate(photoCanvas.width, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(cameraFeed, 0, 0, photoCanvas.width, photoCanvas.height);
+      ctx.restore();
+
+      finalImageData = photoCanvas.toDataURL("image/jpeg", 0.6);
+      capturedImage.src = finalImageData;
+
+      stopCamera();
+      previewScreen.classList.add("open");
+    });
+
+    retakeBtn.addEventListener("click", () => {
+      finalImageData = "";
+      previewScreen.classList.remove("open");
+      startCamera();
+    });
+
+    sendSnapBtn.addEventListener("click", () => {
+      if (!finalImageData) return;
+
+      const caption = msgInput.value.trim();
+      const payload = {
+        sender: currentUser,
+        text: caption,
+        image: finalImageData,
+        timestamp: Date.now()
+      };
+
+      const sig = `${payload.sender}::${payload.text}::${payload.image.slice(0, 48)}::${payload.timestamp}`;
+      appendSingleMessage(payload, sig);
+
+      if (caption) msgInput.value = "";
+      finalImageData = "";
+      previewScreen.classList.remove("open");
+
+      if (activeRoomRef) {
+        push(activeRoomRef, payload).catch((err) => console.error("Firebase photo push error:", err));
+      }
+    });
+
+    function subscribeToRoom(roomName) {
+      if (activeRoomRef) off(activeRoomRef);
+      seenMsgKeys.clear();
+      messageItems.length = 0;
+      chatBody.innerHTML = "";
+      if (!db) return;
+
+      activeRoomRef = ref(db, `chats/${roomName}`);
+      onChildAdded(activeRoomRef, (snapshot) => {
+        appendSingleMessage(snapshot.val(), snapshot.key || "");
+      });
+    }
+
+    toggleSwitchBtn.addEventListener("click", () => {
+      switchPanel.classList.toggle("open");
+    });
+
+    applySwitchBtn.addEventListener("click", () => {
+      const nextMyName = myNameInput.value.trim();
+      const nextPartner = chatPartnerInput.value.trim();
+      const nextRoom = roomSelect.value;
+      const nextLang = langSelect.value;
+      const roomChanged = nextRoom !== currentRoom;
+
+      if (nextMyName) currentUser = nextMyName;
+      if (nextPartner) chatPartner = nextPartner;
+      currentRoom = nextRoom;
+      targetLang = nextLang;
+
+      updateHeaderUI();
+      if (roomChanged) subscribeToRoom(currentRoom);
+      else refreshAllTranslations();
+      switchPanel.classList.remove("open");
+    });
+
+    chatForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const text = msgInput.value.trim();
+      if (!text) return;
+
+      const payload = { sender: currentUser, text: text, timestamp: Date.now() };
+      const sig = `${payload.sender}::${payload.text}::${payload.timestamp}`;
+      appendSingleMessage(payload, sig);
+      msgInput.value = "";
+
+      if (activeRoomRef) {
+        push(activeRoomRef, payload).catch((err) => console.error("Firebase push error:", err));
+      }
+    });
+
+    updateHeaderUI();
+    subscribeToRoom(currentRoom);
+  </script>
+</body>
+</html>
